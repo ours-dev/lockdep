@@ -325,18 +325,6 @@ class TA_SCOPED_CAPABILITY Guard {
         priv::transfer_held_lock<Policy>(adoptable, *this);
     }
 
-    /// Takes a bare lock, which has no class of its own: it is recorded under
-    /// DefaultLockClass<LockType>, shared by every lock of its type.
-    ///
-    /// Transitional. It is what every Guard in the kernel still uses, and it
-    /// is also why nesting two different spin locks reads to the validator as
-    /// taking one lock twice; it goes once the kernel's locks are declared as
-    /// lockdep::Lock.
-    Guard(LockType &lock) TA_ACQUIRE(lock)
-        : m_lock(&lock), m_entry(&lock, DefaultLockClass<LockType>::id()) {
-        this->guard();
-    }
-
     /// Tag-object form, `Guard guard{lock, IRQ_SAVE}`, which the deduction
     /// guide below turns into Guard<Lock, IrqSave>. The tag carries no data;
     /// it only lets the option be written at the call site.
@@ -355,10 +343,6 @@ class TA_SCOPED_CAPABILITY Guard {
         requires(!std::is_same_v<Option, NoOption> && std::is_same_v<Tag, Option>)
     Guard(::lockdep::Lock<LockType> &lock, LockOrder const order, Tag) TA_ACQUIRE(lock)
         : Guard(lock, order) {}
-
-    template <typename Tag>
-        requires(!std::is_same_v<Option, NoOption> && std::is_same_v<Tag, Option>)
-    Guard(LockType &lock, Tag) TA_ACQUIRE(lock) : Guard(lock) {}
 
     ~Guard() TA_RELEASE() {
         unlock();
@@ -593,13 +577,6 @@ Guard(Lock<LockType> &, LockOrder, Option) -> Guard<LockType, Option>;
 template <typename LockType, typename Option>
 Guard(AdoptLock, Lock<LockType> &, priv::GuardAdoptable<LockType, Option> &&)
     -> Guard<LockType, Option>;
-
-template <typename LockType>
-Guard(LockType &) -> Guard<LockType>;
-
-template <typename LockType, typename Option>
-    requires(!std::integral<Option>)
-Guard(LockType &, Option) -> Guard<LockType, Option>;
 
 /// Holds several locks of one class at once, taking them in address order.
 ///

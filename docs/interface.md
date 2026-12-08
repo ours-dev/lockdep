@@ -310,7 +310,6 @@ class Guard {
     explicit Guard(Lock<LockType> &lock);                   // recorded under the declared class
     Guard(Lock<LockType> &lock, LockOrder);                 // at a non-zero rank in its class
     Guard(AdoptLock, Lock<LockType> &lock, Adoptable &&);   // adopt a detached lock
-    Guard(LockType &lock);                                  // transitional: DefaultLockClass<LockType>
     Guard(Lock<LockType> &lock, Option);                    // tag-object form, Guard guard{lock, IRQ_SAVE}
     Guard(Lock<LockType> &lock, LockOrder, Option);         // ordered + tag-object form
 
@@ -335,7 +334,8 @@ class Guard {
 using NullGuard = Guard<void>;
 
 // On Lock<LockType>, for a lock type that can check it:
-auto Lock<LockType>::assert_held() const -> void;   // TA_ASSERT()
+auto Lock<LockType>::assert_held() const -> void;          // TA_ASSERT()
+auto Lock<LockType>::assert_held_shared() const -> void;   // TA_ASSERT_SHARED()
 ```
 
 `assert_held()` is a member of `Lock<T>` rather than Zircon's free

@@ -118,6 +118,11 @@ struct TA_CAPABILITY("mutex") AnnotatedLock {
     auto assert_held() const -> void {
         ++g_assert_held_calls;
     }
+
+    TA_ASSERT_SHARED()
+    auto assert_held_shared() const -> void {
+        ++g_assert_held_calls;
+    }
 };
 LOCKDEP_STATE_SAVER(AnnotatedLock, lockdep::SavedStateOption::IrqSave, AutoInterruptDisabler);
 
@@ -407,9 +412,15 @@ lockdep::Lock<fake::AnnotatedLock> g_wrapped{lockdep::lock_class<struct GuardedD
 int g_guarded_value TA_GUARDED(g_wrapped) = 0;
 
 // Two locks of one type, each declared with its own class, nest without the
-// validator taking them for one lock. Two bare locks of that type do not: they
-// share DefaultLockClass, which is the limitation declaring them removes.
+// validator taking them for one lock. Two locks that share one non-nestable
+// tag collide on AlreadyAcquired, and bare locks are rejected by Guard.
 auto declared_locks_nest() -> bool {
+    static_assert(!std::is_constructible_v<lockdep::Guard<fake::BareLock>, fake::BareLock &>,
+                  "Guard must require lockdep::Lock<T> rather than a raw lock");
+    static_assert(!std::is_constructible_v<lockdep::Guard<fake::SpinLock, lockdep::IrqSave>,
+                                           fake::SpinLock &, lockdep::IrqSave>,
+                  "Guard(LockType &, Tag) must not accept a raw lock");
+
     Owner owner;
     reset_reports();
     {
@@ -420,12 +431,12 @@ auto declared_locks_nest() -> bool {
     }
     auto const declared_clean = reports_of(lockdep::LockResult::AlreadyAcquired) == 0;
 
-    fake::SpinLock a;
-    fake::SpinLock b;
+    lockdep::Lock<fake::SpinLock> dup_a{lockdep::lock_class<struct DuplicateSpinLock>()};
+    lockdep::Lock<fake::SpinLock> dup_b{lockdep::lock_class<struct DuplicateSpinLock>()};
     reset_reports();
     {
-        lockdep::Guard outer{a};
-        lockdep::Guard inner{b};
+        lockdep::Guard outer{dup_a};
+        lockdep::Guard inner{dup_b};
     }
     if constexpr (lockdep::LOCK_VALIDATION_ENABLED) {
         return declared_clean && reports_of(lockdep::LockResult::AlreadyAcquired) == 1;
@@ -449,21 +460,27 @@ auto touch_under_assertion() -> void {
     g_guarded_value = 2;
 }
 
+auto read_under_shared_assertion() -> int {
+    g_wrapped.assert_held_shared();
+    return g_guarded_value;
+}
+
 auto assert_held_checks() -> bool {
     lockdep::Guard<fake::AnnotatedLock, lockdep::IrqSave> guard{g_wrapped};
     auto const before = fake::g_assert_held_calls;
     touch_under_assertion();
-    return fake::g_assert_held_calls == before + 1;
+    auto const value = read_under_shared_assertion();
+    return value == 2 && fake::g_assert_held_calls == before + 2;
 }
 
-auto call_unlocked_drops_and_retakes(fake::SpinLock &lock) -> bool {
+auto call_unlocked_drops_and_retakes(lockdep::Lock<fake::SpinLock> &lock) -> bool {
     lockdep::Guard<fake::SpinLock, lockdep::IrqSave> guard{lock};
     auto inside = false;
     guard.call_unlocked([&] {
         // Released through the policy: unlocked, state restored, unrecorded.
-        inside = !lock.held && fake::g_irq_depth == 0 && !recorded();
+        inside = !lock.lock().held && fake::g_irq_depth == 0 && !recorded();
     });
-    auto const retaken = lock.held && guard.held() && fake::g_irq_depth == 1;
+    auto const retaken = lock.lock().held && guard.held() && fake::g_irq_depth == 1;
     if constexpr (lockdep::LOCK_VALIDATION_ENABLED) {
         return inside && retaken && recorded();
     } else {
@@ -471,17 +488,17 @@ auto call_unlocked_drops_and_retakes(fake::SpinLock &lock) -> bool {
     }
 }
 
-auto call_untracked_keeps_the_lock(fake::SpinLock &lock) -> bool {
+auto call_untracked_keeps_the_lock(lockdep::Lock<fake::SpinLock> &lock) -> bool {
     lockdep::Guard<fake::SpinLock, lockdep::IrqSave> guard{lock};
     auto inside = false;
     guard.call_untracked([&] {
         // Still held, state still saved; only the record is gone.
-        inside = lock.held && fake::g_irq_depth == 1 && !recorded();
+        inside = lock.lock().held && fake::g_irq_depth == 1 && !recorded();
     });
     if constexpr (lockdep::LOCK_VALIDATION_ENABLED) {
-        return inside && lock.held && recorded();
+        return inside && lock.lock().held && recorded();
     } else {
-        return inside && lock.held;
+        return inside && lock.lock().held;
     }
 }
 
@@ -648,65 +665,65 @@ auto class_ids_are_distinct() -> bool {
 
 // --- guards ------------------------------------------------------------------
 
-auto plain_guard(fake::SpinLock &lock) -> bool {
+auto plain_guard(lockdep::Lock<fake::SpinLock> &lock) -> bool {
     lockdep::Guard guard{lock};
-    return lock.held;
+    return lock.lock().held;
 }
 
-auto irq_guard(fake::SpinLock &lock) -> bool {
+auto irq_guard(lockdep::Lock<fake::SpinLock> &lock) -> bool {
     lockdep::Guard<fake::SpinLock, lockdep::IrqSave> guard{lock};
     // The saver is a member, so the state really is saved while the lock is held.
-    return lock.held && fake::g_irq_depth == 1 && fake::g_preempt_depth == 0;
+    return lock.lock().held && fake::g_irq_depth == 1 && fake::g_preempt_depth == 0;
 }
 
-auto combined_guard(fake::SpinLock &lock) -> bool {
+auto combined_guard(lockdep::Lock<fake::SpinLock> &lock) -> bool {
     lockdep::Guard<fake::SpinLock, lockdep::IrqSaveAndPreemptDisable> guard{lock};
-    return lock.held && fake::g_irq_depth == 1 && fake::g_preempt_depth == 1;
+    return lock.lock().held && fake::g_irq_depth == 1 && fake::g_preempt_depth == 1;
 }
 
-auto tag_object_guard(fake::SpinLock &lock) -> bool {
+auto tag_object_guard(lockdep::Lock<fake::SpinLock> &lock) -> bool {
     lockdep::Guard guard{lock, lockdep::IRQ_SAVE};
     static_assert(std::is_same_v<decltype(guard), lockdep::Guard<fake::SpinLock, lockdep::IrqSave>>,
                   "the deduction guide must carry the tag into the template arguments");
-    return lock.held && fake::g_irq_depth == 1;
+    return lock.lock().held && fake::g_irq_depth == 1;
 }
 
-auto bare_lock_guard(fake::BareLock &lock) -> bool {
+auto bare_lock_guard(lockdep::Lock<fake::BareLock> &lock) -> bool {
     // A lock with no savers still guards with no options.
     lockdep::Guard guard{lock};
     return guard.held();
 }
 
-auto strict_guard(fake::StrictLock &lock) -> bool {
+auto strict_guard(lockdep::Lock<fake::StrictLock> &lock) -> bool {
     // The only spelling StrictLock accepts.
     lockdep::Guard<fake::StrictLock, lockdep::IrqSave> guard{lock};
     return guard.held() && fake::g_irq_depth == 1;
 }
 
-auto early_unlock(fake::SpinLock &lock) -> bool {
+auto early_unlock(lockdep::Lock<fake::SpinLock> &lock) -> bool {
     lockdep::Guard<fake::SpinLock, lockdep::IrqSave> guard{lock};
     guard.unlock();
     // Restored at the unlock, not at the end of the scope.
-    return !lock.held && !guard.held() && fake::g_irq_depth == 0;
+    return !lock.lock().held && !guard.held() && fake::g_irq_depth == 0;
 }
 
-auto unguard_keeps_saved_state(fake::SpinLock &lock) -> bool {
+auto unguard_keeps_saved_state(lockdep::Lock<fake::SpinLock> &lock) -> bool {
     auto kept = false;
     {
         lockdep::Guard<fake::SpinLock, lockdep::IrqSave> guard{lock};
         guard.unguard();
         // Handed off, not released: the lock stays taken and the state stays
         // saved, but the record of the acquisition is gone with the frame.
-        kept = lock.held && !guard.held() && fake::g_irq_depth == 1 && !recorded();
+        kept = lock.lock().held && !guard.held() && fake::g_irq_depth == 1 && !recorded();
     }
     // The new owner releases; the frame that saved the state restored it.
-    lock.release();
+    lock.lock().release();
     return kept && fake::g_irq_depth == 0;
 }
 
 // Guard over an annotated lock, through both DefaultLockPolicy and a saver
 // adapted into a policy, including an early unlock.
-auto annotated_guards(fake::AnnotatedLock &lock) -> bool {
+auto annotated_guards(lockdep::Lock<fake::AnnotatedLock> &lock) -> bool {
     {
         lockdep::Guard guard{lock};
     }
@@ -740,24 +757,24 @@ auto trace_is(char const *calls, bool const *recorded) -> bool {
 // pre_validate() before the record, acquire() after it, release() after the
 // record is gone. The record only exists where validation is compiled in.
 auto policy_order() -> bool {
-    fake::PolicyLock lock;
+    lockdep::Lock<fake::PolicyLock> lock{lockdep::lock_class<struct PolicyOrderLock>()};
     reset_trace();
     {
         lockdep::Guard<fake::PolicyLock, fake::TryLock> guard{lock};
-        if (!guard.held() || !lock.held || fake::g_saved != 1) {
+        if (!guard.held() || !lock.lock().held || fake::g_saved != 1) {
             return false;
         }
     }
     constexpr auto V = lockdep::LOCK_VALIDATION_ENABLED;
     bool const recorded[] = {false, V, false};
-    return trace_is("par", recorded) && fake::g_saved == 0 && !lock.held;
+    return trace_is("par", recorded) && fake::g_saved == 0 && !lock.lock().held;
 }
 
 // A try-lock that fails leaves no record, no saved state and nothing to
 // release.
 auto failed_try_lock() -> bool {
-    fake::PolicyLock lock;
-    lock.busy = true;
+    lockdep::Lock<fake::PolicyLock> lock{lockdep::lock_class<struct FailedTryLock>()};
+    lock.lock().busy = true;
     reset_trace();
     auto nothing_left = false;
     {
@@ -1247,7 +1264,8 @@ auto irq_safety_is_checked_across_states() -> bool {
 
 // A Guard records an irq-safe lock on the CPU's state and anything else on the
 // thread's, as system_get_thread_lock_state() hands them out.
-auto states_follow_irq_safety(fake::SpinLock &irq_safe, fake::BareLock &plain) -> bool {
+auto states_follow_irq_safety(lockdep::Lock<fake::SpinLock> &irq_safe,
+                              lockdep::Lock<fake::BareLock> &plain) -> bool {
     auto on_cpu = false;
     {
         lockdep::Guard guard{irq_safe};
@@ -1275,10 +1293,10 @@ auto check(char const *name, bool ok) -> void {
 } // namespace
 
 auto main() -> int {
-    fake::SpinLock a;
-    fake::BareLock bare;
-    fake::StrictLock strict;
-    fake::AnnotatedLock annotated;
+    lockdep::Lock<fake::SpinLock> a{lockdep::lock_class<struct MainSpinLock>()};
+    lockdep::Lock<fake::BareLock> bare{lockdep::lock_class<struct MainBareLock>()};
+    lockdep::Lock<fake::StrictLock> strict{lockdep::lock_class<struct MainStrictLock>()};
+    lockdep::Lock<fake::AnnotatedLock> annotated{lockdep::lock_class<struct MainAnnotatedLock>()};
 
     check("class_ids_are_distinct", class_ids_are_distinct());
     check("named_classes", named_classes());

@@ -171,6 +171,10 @@ namespace priv {
 template <typename LockType>
 concept AssertsHeld = requires(LockType const &lock) { lock.assert_held(); };
 
+/// A reader-writer lock type that can check that the current context holds it shared.
+template <typename LockType>
+concept AssertsHeldShared = requires(LockType const &lock) { lock.assert_held_shared(); };
+
 /// A lock and the class it belongs to.
 ///
 /// Composition rather than Zircon's shape. Zircon makes the class part of the
@@ -227,6 +231,13 @@ class TA_CAPABILITY("lock") Lock {
         requires AssertsHeld<LockType>
     {
         static_cast<void>(m_lock.assert_held());
+    }
+
+    TA_ASSERT_SHARED()
+    auto assert_held_shared() const -> void
+        requires AssertsHeldShared<LockType>
+    {
+        static_cast<void>(m_lock.assert_held_shared());
     }
 
     /// INVALID_LOCK_CLASS_ID when lock metadata is compiled out.
