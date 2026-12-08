@@ -10,8 +10,12 @@
 #include <lockdep/runtime_api.hpp>
 #include <lockdep/thread_lock_state.hpp>
 
+#include <compare>
+#include <concepts>
+#include <limits>
 #include <optional>
 #include <tuple>
+#include <type_traits>
 #include <utility>
 
 #include <ours/compiler.hpp>
@@ -75,19 +79,173 @@ namespace priv {
         using Type = PolicyFor<Lock, Option>;
     };
 
+    template <typename Policy, typename Source, typename Dest>
+    auto transfer_held_lock(Source &source, Dest &dest) noexcept -> void {
+        dest.m_entry.assign_metadata(source.m_entry.address(), source.m_entry.id(),
+                                     source.m_entry.order());
+        if constexpr (LOCK_VALIDATION_ENABLED) {
+            if (auto *const state = source.m_context.get()) {
+                typename Policy::ValidationGuard const validation_guard{};
+                state->replace(source.m_entry, dest.m_entry);
+                dest.m_context.set(state);
+                source.m_context.set(nullptr);
+            } else {
+                dest.m_context.set(nullptr);
+            }
+        }
+        source.m_entry.clear();
+        dest.m_state = source.m_state;
+        source.m_state = typename Policy::State{};
+        dest.m_lock = std::exchange(source.m_lock, nullptr);
+    }
+
 } // namespace priv
 
-/// The rank of a lock among the locks of its class held together.
+template <typename LockType, typename Option = NoOption>
+class Guard;
+
+/// Tag selecting the adopting Guard constructor, which takes over a held lock
+/// and its held-list record detached by `Guard::take()`.
+struct AdoptLock final {};
+
+constexpr auto ADOPT_LOCK = AdoptLock{};
+
+/// The non-zero rank of a lock among the locks of its class held together.
 ///
 /// Two locks of one class held at once read to the validator as a mistake
-/// unless the second one's order rises above the first's. A Nestable class
-/// supplies the order itself -- a depth in a tree, say -- and ScopedGuard
-/// uses the locks' addresses. A strong type rather than a bare integer, so
-/// that `Guard guard{lock, LockOrder{2}}` cannot be confused with the
-/// option-tag form `Guard guard{lock, IRQ_SAVE}`.
-struct LockOrder {
-    usize value;
+/// unless both carry explicit ranks and the second rises above the first. A
+/// Nestable class supplies the rank from its own structure -- a depth in a
+/// tree, say -- and ScopedGuard uses the locks' addresses. Rank zero is
+/// reserved internally for an unordered single-lock Guard, so a LockOrder is
+/// always non-zero. Keeping it a strong type rather than a bare integer
+/// ensures `Guard guard{lock, node.lock_order()}` cannot be confused with the
+/// option-tag form `Guard guard{lock, IRQ_SAVE}`, and prevents accidental
+/// bare-integer calls such as `Guard guard{lock, 1}`.
+class LockOrder final {
+  public:
+    constexpr explicit LockOrder(usize const value) : m_value(value) {
+        if (value == 0) {
+            __builtin_trap();
+        }
+    }
+
+    [[nodiscard]]
+    constexpr auto value() const -> usize {
+        return m_value;
+    }
+
+    [[nodiscard]]
+    constexpr auto operator+(usize const delta) const -> LockOrder {
+        if (delta > std::numeric_limits<usize>::max() - m_value) {
+            __builtin_trap();
+        }
+        return LockOrder{m_value + delta};
+    }
+
+    [[nodiscard]]
+    constexpr auto operator-(usize const delta) const -> LockOrder {
+        if (delta >= m_value) {
+            __builtin_trap();
+        }
+        return LockOrder{m_value - delta};
+    }
+
+    [[nodiscard]]
+    constexpr auto operator==(LockOrder const &) const -> bool = default;
+
+    [[nodiscard]]
+    constexpr auto operator<=>(LockOrder const &) const = default;
+
+  private:
+    usize m_value;
 };
+
+namespace priv {
+    /// Carries ownership of a held lock and its validator entry across stack
+    /// frames between `Guard::take()` and `Guard(AdoptLock, ...)`.
+    ///
+    /// An active instance owns a live lock and an entry linked into a
+    /// ThreadLockState list; destroying or overwriting it without adopting it
+    /// into a Guard traps immediately.
+    template <typename LockType, typename Option = NoOption>
+    class [[nodiscard]] GuardAdoptable final {
+        using Policy = typename PolicyOrStandIn<LockType, Option>::Type;
+
+      public:
+        GuardAdoptable() = default;
+
+        GuardAdoptable(GuardAdoptable const &) = delete;
+        auto operator=(GuardAdoptable const &) -> GuardAdoptable & = delete;
+
+        GuardAdoptable(GuardAdoptable &&other) noexcept {
+            move_from(other);
+        }
+
+        auto operator=(GuardAdoptable &&other) noexcept -> GuardAdoptable & {
+            if (this != &other) {
+                if (m_lock != nullptr) {
+                    __builtin_trap();
+                }
+                move_from(other);
+            }
+            return *this;
+        }
+
+        ~GuardAdoptable() {
+            if (m_lock != nullptr) {
+                __builtin_trap();
+            }
+        }
+
+        [[nodiscard]]
+        explicit operator bool() const {
+            return m_lock != nullptr;
+        }
+
+        [[nodiscard]]
+        auto wraps_lock(LockType const &lock) const -> bool {
+            return m_lock == &lock;
+        }
+
+        [[nodiscard]]
+        auto wraps_lock(::lockdep::Lock<LockType> const &lock) const -> bool {
+            return m_lock == &lock.lock();
+        }
+
+        [[nodiscard]]
+        auto lock() const -> LockType const * {
+            return m_lock;
+        }
+
+      private:
+        friend class ::lockdep::Guard<LockType, Option>;
+
+        template <typename P, typename S, typename D>
+        friend auto transfer_held_lock(S &, D &) noexcept -> void;
+
+        explicit GuardAdoptable(::lockdep::Guard<LockType, Option> &guard) noexcept {
+            transfer_held_lock<Policy>(guard, *this);
+        }
+
+        auto move_from(GuardAdoptable &other) noexcept -> void {
+            if (other.m_lock == nullptr) {
+                return;
+            }
+            transfer_held_lock<Policy>(other, *this);
+        }
+
+        LockType *m_lock{nullptr};
+
+        [[no_unique_address]]
+        typename Policy::State m_state{};
+
+        [[no_unique_address]]
+        GuardEntry m_entry;
+
+        [[no_unique_address]]
+        ContextHolder<LOCK_VALIDATION_ENABLED> m_context;
+    };
+} // namespace priv
 
 /// Holds one lock for one scope, the way the lock's policy says to hold it.
 ///
@@ -102,7 +260,7 @@ struct LockOrder {
 /// that was never held" -- the annotations were pure documentation until this
 /// was added. Mirrors Zircon's lockdep::Guard, which is __TA_SCOPED_CAPABILITY
 /// with __TA_ACQUIRE on the constructor and __TA_RELEASE on Release().
-template <typename LockType, typename Option = NoOption>
+template <typename LockType, typename Option>
 class TA_SCOPED_CAPABILITY Guard {
     using Self = Guard;
 
@@ -135,23 +293,36 @@ class TA_SCOPED_CAPABILITY Guard {
                   "acquire() returning bool, and release()");
 
   public:
+    using Adoptable = priv::GuardAdoptable<LockType, Option>;
+
     /// Takes a lock declared as lockdep::Lock<LockType>, recording it under
     /// the class its declaration named.
     ///
     /// The capability acquired is the Lock itself, which is what members are
     /// guarded by: TA_GUARDED(m_pi_lock) with m_pi_lock the Lock.
     explicit Guard(::lockdep::Lock<LockType> &lock) TA_ACQUIRE(lock)
-        : m_lock(lock.lock()), m_entry(&lock.lock(), lock.id()) {
+        : m_lock(&lock.lock()), m_entry(&lock.lock(), lock.id()) {
         this->guard();
     }
 
     /// Takes a lock of a class that may be held more than once, at |order|
     /// among the locks of that class this context holds: the orders have to
-    /// rise, or the validator reports InvalidNesting. Zircon's ordered Guard
-    /// constructor.
+    /// rise, or the validator reports InvalidNesting.
     Guard(::lockdep::Lock<LockType> &lock, LockOrder const order) TA_ACQUIRE(lock)
-        : m_lock(lock.lock()), m_entry(&lock.lock(), lock.id(), order.value) {
+        : m_lock(&lock.lock()), m_entry(&lock.lock(), lock.id(), order.value()) {
         this->guard();
+    }
+
+    /// Takes over a held lock and its validator entry previously detached by
+    /// `Guard::take()`.
+    template <typename Tag = AdoptLock>
+        requires(std::is_same_v<Tag, AdoptLock> &&
+                 std::is_trivially_copyable_v<typename Policy::State>)
+    Guard(Tag, ::lockdep::Lock<LockType> &lock, Adoptable &&adoptable) TA_ACQUIRE(lock) {
+        if (adoptable.m_lock != &lock.lock()) {
+            __builtin_trap();
+        }
+        priv::transfer_held_lock<Policy>(adoptable, *this);
     }
 
     /// Takes a bare lock, which has no class of its own: it is recorded under
@@ -162,7 +333,7 @@ class TA_SCOPED_CAPABILITY Guard {
     /// taking one lock twice; it goes once the kernel's locks are declared as
     /// lockdep::Lock.
     Guard(LockType &lock) TA_ACQUIRE(lock)
-        : m_lock(lock), m_entry(&lock, DefaultLockClass<LockType>::id()) {
+        : m_lock(&lock), m_entry(&lock, DefaultLockClass<LockType>::id()) {
         this->guard();
     }
 
@@ -182,6 +353,11 @@ class TA_SCOPED_CAPABILITY Guard {
 
     template <typename Tag>
         requires(!std::is_same_v<Option, NoOption> && std::is_same_v<Tag, Option>)
+    Guard(::lockdep::Lock<LockType> &lock, LockOrder const order, Tag) TA_ACQUIRE(lock)
+        : Guard(lock, order) {}
+
+    template <typename Tag>
+        requires(!std::is_same_v<Option, NoOption> && std::is_same_v<Tag, Option>)
     Guard(LockType &lock, Tag) TA_ACQUIRE(lock) : Guard(lock) {}
 
     ~Guard() TA_RELEASE() {
@@ -197,9 +373,9 @@ class TA_SCOPED_CAPABILITY Guard {
     /// stretch of code that holds no lock yet still runs with interrupts off,
     /// which nothing in its text says.
     TA_RELEASE() auto unlock() -> void {
-        if (m_held) {
+        if (m_lock != nullptr) {
             release_lock();
-            m_held = false;
+            m_lock = nullptr;
         }
     }
 
@@ -217,21 +393,53 @@ class TA_SCOPED_CAPABILITY Guard {
     /// the guard itself is destroyed -- the new owner releases the lock, and
     /// the state belongs to the frame that saved it.
     TA_RELEASE() auto unguard() -> void {
-        if (m_held) {
+        if (m_lock != nullptr) {
             unregister();
-            m_held = false;
+            m_lock = nullptr;
         }
     }
 
-    /// Whether the guard holds its lock: false after unlock() or unguard(),
-    /// and after a try-lock policy failed to acquire.
-    [[nodiscard]]
-    auto held() const -> bool {
-        return m_held;
+    /// Detaches the held lock, its policy state, and its held-list record into
+    /// an `Adoptable` token so another scope or wrapper can adopt it into a
+    /// fresh `Guard(AdoptLock, ...)`.
+    ///
+    /// Restricted to policies whose `State` is trivially copyable: an RAII
+    /// state saver adapted via `SaverPolicy` would restore early if moved.
+    TA_RELEASE()
+    auto take() -> Adoptable
+        requires std::is_trivially_copyable_v<typename Policy::State>
+    {
+        if (m_lock == nullptr) {
+            __builtin_trap();
+        }
+        return Adoptable{*this};
     }
 
+    /// Whether the guard holds its lock: false after unlock(), unguard(), or
+    /// take(), and after a try-lock policy failed to acquire.
+    [[nodiscard]]
+    auto held() const -> bool {
+        return m_lock != nullptr;
+    }
+
+    [[nodiscard]]
     explicit operator bool() const {
-        return m_held;
+        return m_lock != nullptr;
+    }
+
+    [[nodiscard]]
+    auto wraps_lock(LockType const &lock) const -> bool {
+        return m_lock == &lock;
+    }
+
+    [[nodiscard]]
+    auto wraps_lock(::lockdep::Lock<LockType> const &lock) const -> bool {
+        return m_lock == &lock.lock();
+    }
+
+    [[nodiscard]]
+    auto lock() const -> LockType const * {
+        return m_lock;
     }
 
     /// Releases the lock around |op| and takes it back afterwards, so that one
@@ -245,13 +453,15 @@ class TA_SCOPED_CAPABILITY Guard {
     /// that does not hold its lock runs |op| and leaves the lock alone.
     template <typename Op>
     TA_NO_THREAD_SAFETY_ANALYSIS auto call_unlocked(Op &&op) -> void {
-        if (!m_held) {
+        if (m_lock == nullptr) {
             std::forward<Op>(op)();
             return;
         }
-        release_lock();
-        m_held = false;
+        auto *const lock = std::exchange(m_lock, nullptr);
+        unregister();
+        Policy::release(*lock, m_state);
         std::forward<Op>(op)();
+        m_lock = lock;
         guard();
     }
 
@@ -262,7 +472,7 @@ class TA_SCOPED_CAPABILITY Guard {
     /// meant to be temporary. Zircon's Guard::CallUntracked().
     template <typename Op>
     auto call_untracked(Op &&op) -> void {
-        if (!m_held) {
+        if (m_lock == nullptr) {
             std::forward<Op>(op)();
             return;
         }
@@ -273,6 +483,11 @@ class TA_SCOPED_CAPABILITY Guard {
 
   private:
     USTL_NO_MOVEABLE_AND_COPYABLE(Guard);
+
+    friend class priv::GuardAdoptable<LockType, Option>;
+
+    template <typename P, typename S, typename D>
+    friend auto priv::transfer_held_lock(S &, D &) noexcept -> void;
 
     /// The two helpers that actually touch the lock are hidden from the
     /// analysis. The Guard is the capability the caller sees; if the analysis
@@ -288,13 +503,13 @@ class TA_SCOPED_CAPABILITY Guard {
     /// undoing whatever pre_validate() did is the policy's own business, as
     /// in Zircon.
     TA_NO_THREAD_SAFETY_ANALYSIS auto guard() -> void {
-        Policy::pre_validate(m_lock, m_state);
+        Policy::pre_validate(*m_lock, m_state);
         record();
-        if (Policy::acquire(m_lock, m_state)) {
-            m_held = true;
+        if (Policy::acquire(*m_lock, m_state)) {
             return;
         }
         unregister();
+        m_lock = nullptr;
     }
 
     /// The record goes before the lock does, in the order Zircon's
@@ -303,7 +518,7 @@ class TA_SCOPED_CAPABILITY Guard {
     /// as held here.
     TA_NO_THREAD_SAFETY_ANALYSIS auto release_lock() -> void {
         unregister();
-        Policy::release(m_lock, m_state);
+        Policy::release(*m_lock, m_state);
     }
 
     /// Recorded on the state the environment hands out for this lock's
@@ -329,7 +544,7 @@ class TA_SCOPED_CAPABILITY Guard {
         }
     }
 
-    LockType &m_lock;
+    LockType *m_lock{nullptr};
 
     /// Whatever the policy keeps while the lock is held -- the saved interrupt
     /// state, for IrqSave.
@@ -338,14 +553,11 @@ class TA_SCOPED_CAPABILITY Guard {
 
     /// This acquisition's entry on the lock context's held list, and the
     /// context it went onto. Both are empty types when validation is compiled
-    /// out, so a guard then costs no more than it did before lockdep had
-    /// anything to say.
+    /// out, so a guard with an empty policy state is a single pointer.
     [[no_unique_address]]
     priv::GuardEntry m_entry;
     [[no_unique_address]]
     priv::ContextHolder<LOCK_VALIDATION_ENABLED> m_context;
-
-    bool m_held{false};
 };
 
 template <>
@@ -362,6 +574,8 @@ class Guard<void> {
     }
 };
 
+using NullGuard = Guard<void>;
+
 template <typename LockType>
 Guard(Lock<LockType> &) -> Guard<LockType>;
 
@@ -369,12 +583,22 @@ template <typename LockType>
 Guard(Lock<LockType> &, LockOrder) -> Guard<LockType>;
 
 template <typename LockType, typename Option>
+    requires(!std::integral<Option>)
 Guard(Lock<LockType> &, Option) -> Guard<LockType, Option>;
+
+template <typename LockType, typename Option>
+    requires(!std::integral<Option>)
+Guard(Lock<LockType> &, LockOrder, Option) -> Guard<LockType, Option>;
+
+template <typename LockType, typename Option>
+Guard(AdoptLock, Lock<LockType> &, priv::GuardAdoptable<LockType, Option> &&)
+    -> Guard<LockType, Option>;
 
 template <typename LockType>
 Guard(LockType &) -> Guard<LockType>;
 
 template <typename LockType, typename Option>
+    requires(!std::integral<Option>)
 Guard(LockType &, Option) -> Guard<LockType, Option>;
 
 /// Holds several locks of one class at once, taking them in address order.

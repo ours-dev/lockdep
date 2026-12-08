@@ -159,14 +159,17 @@ struct TraceEntry {
     char call;
     bool recorded;
 };
-inline TraceEntry g_trace[8]{};
+constexpr int MAX_TRACE = 32;
+inline TraceEntry g_trace[MAX_TRACE]{};
 inline int g_trace_length = 0;
 inline int g_saved = 0;
 
 inline auto trace(char const call) -> void {
     auto const *const state =
         lockdep::system_get_thread_lock_state(lockdep::ValidationOptions::None);
-    g_trace[g_trace_length] = TraceEntry{call, !state->empty()};
+    if (g_trace_length < MAX_TRACE) {
+        g_trace[g_trace_length] = TraceEntry{call, !state->empty()};
+    }
     ++g_trace_length;
 }
 
@@ -495,23 +498,49 @@ struct Tree {
 auto ordered_guards() -> bool {
     Tree tree;
     reset_reports();
+    constexpr auto BASE = lockdep::LockOrder{4};
+    static_assert(BASE + 3 == lockdep::LockOrder{7});
+    static_assert(BASE - 3 == lockdep::LockOrder{1});
+    static_assert(BASE < BASE + 1 && BASE + 1 > BASE);
     {
-        lockdep::Guard parent{tree.m_parent, lockdep::LockOrder{1}};
-        lockdep::Guard child{tree.m_child, lockdep::LockOrder{2}};
+        lockdep::Guard parent{tree.m_parent, BASE - 3};
+        lockdep::Guard child{tree.m_child, BASE};
         static_assert(std::is_same_v<decltype(child), lockdep::Guard<fake::BareLock>>,
                       "an ordered Guard over Lock<T> is a Guard<T>");
     }
     auto const rising = g_report_count == 0;
     {
-        lockdep::Guard parent{tree.m_parent, lockdep::LockOrder{2}};
-        lockdep::Guard child{tree.m_child, lockdep::LockOrder{1}};
+        lockdep::Guard parent{tree.m_parent, BASE};
+        lockdep::Guard child{tree.m_child, BASE - 3};
+    }
+    auto tagged_ok = false;
+    {
+        lockdep::Lock<fake::SpinLock> irq_node{
+            lockdep::lock_class<struct IrqTreeNode, lockdep::ValidationOptions::Nestable>()};
+        lockdep::Guard tagged{irq_node, BASE, lockdep::IRQ_SAVE};
+        static_assert(
+            std::is_same_v<decltype(tagged), lockdep::Guard<fake::SpinLock, lockdep::IrqSave>>,
+            "ordered Guard with option tag must deduce Option");
+        tagged_ok = tagged.held() && tagged.wraps_lock(irq_node) && fake::g_irq_depth == 1;
     }
     if constexpr (lockdep::LOCK_VALIDATION_ENABLED) {
-        return rising && reports_of(lockdep::LockResult::InvalidNesting) == 1;
+        return rising && tagged_ok && reports_of(lockdep::LockResult::InvalidNesting) == 1;
     } else {
-        return rising && g_report_count == 0;
+        return rising && tagged_ok && g_report_count == 0;
     }
 }
+
+template <typename Lockable, typename Arg>
+concept DeducesTwoArgGuard = requires(Lockable &lock, Arg arg) { lockdep::Guard{lock, arg}; };
+
+static_assert(!DeducesTwoArgGuard<lockdep::Lock<fake::BareLock>, int> &&
+                  !DeducesTwoArgGuard<lockdep::Lock<fake::BareLock>, usize>,
+              "bare integer ranks must not deduce or construct a Guard");
+static_assert(!std::is_constructible_v<lockdep::Guard<fake::BareLock>,
+                                       lockdep::Lock<fake::BareLock> &, int> &&
+                  !std::is_constructible_v<lockdep::Guard<fake::BareLock>,
+                                           lockdep::Lock<fake::BareLock> &, usize>,
+              "LockOrder construction must stay explicit");
 
 // Three locks of one class, as a ScopedGuard sees them.
 struct Buckets {
@@ -746,13 +775,103 @@ auto void_guard() -> bool {
     return !guard.held();
 }
 
+template <typename GuardType>
+concept CanTakeGuard = requires(GuardType &guard) { guard.take(); };
+
+static_assert(!CanTakeGuard<lockdep::Guard<fake::SpinLock, lockdep::IrqSave>>,
+              "RAII state savers adapted via SaverPolicy cannot be moved across scopes");
+static_assert(CanTakeGuard<lockdep::Guard<fake::PolicyLock, lockdep::IrqSave>>,
+              "policies with trivially copyable State support take()");
+static_assert(CanTakeGuard<lockdep::Guard<fake::AnnotatedLock>>,
+              "DefaultLockPolicy has an empty trivially copyable State and supports take()");
+
+auto take_annotated_lock() -> lockdep::Guard<fake::AnnotatedLock>::Adoptable {
+    lockdep::Guard guard{g_wrapped};
+    g_guarded_value = 10;
+    return guard.take();
+}
+
+auto guard_take_and_adopt() -> bool {
+    // Empty Adoptable supports default construction and move operations.
+    lockdep::Guard<fake::AnnotatedLock>::Adoptable empty_first;
+    lockdep::Guard<fake::AnnotatedLock>::Adoptable empty_second{std::move(empty_first)};
+    empty_first = std::move(empty_second);
+    if (static_cast<bool>(empty_first)) {
+        return false;
+    }
+
+    // Cross-function handoff under -Wthread-safety.
+    auto moved_once = take_annotated_lock();
+    if (!moved_once || !moved_once.wraps_lock(g_wrapped) ||
+        moved_once.lock() != &g_wrapped.lock()) {
+        return false;
+    }
+    lockdep::Guard<fake::AnnotatedLock>::Adoptable moved_twice;
+    moved_twice = std::move(moved_once);
+    // NOLINTNEXTLINE(bugprone-use-after-move) — verifying moved-from Adoptable is empty
+    if (static_cast<bool>(moved_once) || !moved_twice) {
+        return false;
+    }
+    {
+        lockdep::Guard adopted{lockdep::ADOPT_LOCK, g_wrapped, std::move(moved_twice)};
+        static_assert(std::is_same_v<decltype(adopted), lockdep::Guard<fake::AnnotatedLock>>);
+        // NOLINTNEXTLINE(bugprone-use-after-move) — verifying adopted Adoptable is drained
+        if (static_cast<bool>(moved_twice) || !adopted.held() || !adopted.wraps_lock(g_wrapped)) {
+            return false;
+        }
+        g_guarded_value = 11;
+    }
+    if (recorded()) {
+        return false;
+    }
+
+    // Policy state and Nestable LockOrder survive take(), in-place splicing
+    // while another lock is held, and call_unlocked() on the adopted Guard.
+    lockdep::Lock<fake::PolicyLock> first_policy{
+        lockdep::lock_class<struct AdoptPolicyNode, lockdep::ValidationOptions::Nestable>()};
+    lockdep::Lock<fake::PolicyLock> second_policy{
+        lockdep::lock_class<struct AdoptPolicyNode, lockdep::ValidationOptions::Nestable>()};
+    reset_reports();
+    reset_trace();
+    {
+        lockdep::Guard outer{first_policy, lockdep::LockOrder{3}, lockdep::IRQ_SAVE};
+        lockdep::Guard inner{second_policy, lockdep::LockOrder{6}, lockdep::IRQ_SAVE};
+        auto outer_adopt = outer.take();
+        if (outer.held() || !first_policy.lock().held || fake::g_saved != 2) {
+            return false;
+        }
+        lockdep::Guard adopted_outer{lockdep::ADOPT_LOCK, first_policy, std::move(outer_adopt)};
+        inner.unlock();
+        if (fake::g_saved != 1 || !adopted_outer.held()) {
+            return false;
+        }
+        auto unlocked_midway = false;
+        adopted_outer.call_unlocked([&] {
+            unlocked_midway = !first_policy.lock().held && fake::g_saved == 0 && !recorded();
+        });
+        if (!unlocked_midway || !first_policy.lock().held || fake::g_saved != 1) {
+            return false;
+        }
+        // adopted_outer still remembers order 3 after call_unlocked(), so an
+        // inner acquisition at order 6 nests cleanly.
+        {
+            lockdep::Guard valid_inner{second_policy, lockdep::LockOrder{6}, lockdep::IRQ_SAVE};
+        }
+        if (g_report_count != 0) {
+            return false;
+        }
+    }
+    return fake::g_saved == 0 && !first_policy.lock().held && !second_policy.lock().held &&
+           !recorded();
+}
+
 // --- guard cost --------------------------------------------------------------
 
-// With validation compiled out the entry, the context slot and the savers must
-// all vanish, leaving just the lock reference and the held flag.
+// With validation compiled out the entry, the context slot and an empty policy
+// state must all vanish, leaving a single pointer to the lock.
 static_assert(lockdep::LOCK_VALIDATION_ENABLED ||
-                  sizeof(lockdep::Guard<fake::BareLock>) <= 2 * sizeof(void *),
-              "a guard must cost nothing extra when validation is disabled");
+                  sizeof(lockdep::Guard<fake::BareLock>) == sizeof(void *),
+              "a guard with an empty policy state must be pointer-sized when validation is off");
 
 // --- dependency graph --------------------------------------------------------
 
@@ -916,15 +1035,20 @@ auto same_class_rules() -> bool {
     auto const reentrance = second_of_class<Multi>(&a, &a, 0, 0) == LockResult::Reentrance;
     // A second lock of a plain class.
     auto const already = second_of_class<Plain>(&a, &b, 0, 0) == LockResult::AlreadyAcquired;
-    // A nestable class needs its order to rise, and then nests freely.
+    // A nestable class needs both locks to carry explicit orders and rise.
     auto const nesting = second_of_class<Nestable>(&a, &b, 2, 1) == LockResult::InvalidNesting;
+    auto const unordered_outer =
+        second_of_class<Nestable>(&a, &b, 0, 2) == LockResult::InvalidNesting;
+    auto const unordered_inner =
+        second_of_class<Nestable>(&a, &b, 2, 0) == LockResult::InvalidNesting;
     auto const nested = second_of_class<Nestable>(&a, &b, 1, 2) == LockResult::Success;
     // Any number of a MultiAcquire class, in any order.
     auto const multi = second_of_class<Multi>(&a, &b, 0, 0) == LockResult::Success;
     // ReAcquireFatal makes the plain mistake fatal.
     auto const fatal =
         second_of_class<Fatal>(&a, &b, 0, 0) == LockResult::AlreadyAcquired && g_fatal_count == 1;
-    return reentrance && already && nesting && nested && multi && fatal;
+    return reentrance && already && nesting && unordered_outer && unordered_inner && nested &&
+           multi && fatal;
 }
 
 auto leaf_must_be_last() -> bool {
@@ -1166,6 +1290,7 @@ auto main() -> int {
     check("call_unlocked_drops_and_retakes", call_unlocked_drops_and_retakes(a));
     check("call_untracked_keeps_the_lock", call_untracked_keeps_the_lock(a));
     check("ordered_guards", ordered_guards());
+    check("guard_take_and_adopt", guard_take_and_adopt());
     check("scoped_guard_takes_address_order", scoped_guard_takes_address_order());
     check("scoped_guard_with_option", scoped_guard_with_option());
     check("plain_guard", plain_guard(a));

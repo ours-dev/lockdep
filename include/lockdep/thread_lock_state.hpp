@@ -51,6 +51,19 @@ class AcquiredLockEntry {
         return m_hook.is_linked();
     }
 
+    auto assign_metadata(void const *const address, LockClassId const id, usize const order)
+        -> void {
+        m_address = address;
+        m_id = id;
+        m_order = order;
+    }
+
+    auto clear() -> void {
+        m_address = nullptr;
+        m_id = INVALID_LOCK_CLASS_ID;
+        m_order = 0;
+    }
+
   private:
     USTL_NOCOPYABLE(AcquiredLockEntry);
 
@@ -166,6 +179,22 @@ class ThreadLockState {
         }
     }
 
+    /// Moves a held-lock record from |original| to |replacement| in place,
+    /// preserving its position on the held list without re-validating or
+    /// perturbing reporting state.
+    auto replace(AcquiredLockEntry &original, AcquiredLockEntry &replacement) -> void {
+        if constexpr (!LOCK_VALIDATION_ENABLED) {
+            return;
+        }
+        replacement.assign_metadata(original.address(), original.id(), original.order());
+        if (original.is_linked()) {
+            static_cast<void>(
+                m_acquired_locks.insert(m_acquired_locks.iterator_to(original), replacement));
+            m_acquired_locks.erase(original);
+        }
+        original.clear();
+    }
+
     /// Fatal if this context holds any tracked lock -- for code that must run
     /// with none held, such as a context switch out of a thread. Reports the
     /// most recent acquisition, as Zircon does.
@@ -201,22 +230,26 @@ class ThreadLockState {
 
     /// A second lock of the class of one already held.
     ///
-    /// The very same lock is re-entrance, always an error. Otherwise it is
-    /// legitimate only for a MultiAcquire class, or when the new lock's order
-    /// rises above the held one's: a Nestable class is nested by an order the
-    /// caller supplies, and a group of one class taken together is ordered by
-    /// address. Order zero on a class that is not Nestable is the plain
-    /// mistake of taking a second lock of it.
+    /// The very same lock is re-entrance, always an error. Otherwise holding
+    /// two locks of one class is legitimate only for a MultiAcquire class, or
+    /// when both locks carry non-zero explicit orders and the new order rises
+    /// above the held one's: a Nestable class supplies the order from its own
+    /// structure, while a group taken together through ScopedGuard orders by
+    /// address. An unordered lock (order zero) may still be held on its own,
+    /// even for a Nestable class, without permitting a second lock of that
+    /// class to nest underneath it.
     auto check_same_class(AcquiredLockEntry const &entry, AcquiredLockEntry const &held_entry,
                           LockClassState const &cls) -> void {
         if (entry.address() == held_entry.address()) {
             report(entry, &held_entry, LockResult::Reentrance);
             return;
         }
-        if (cls.has(ValidationOptions::MultiAcquire) || entry.order() > held_entry.order()) {
+        if (cls.has(ValidationOptions::MultiAcquire) ||
+            (held_entry.order() != 0 && entry.order() > held_entry.order())) {
             return;
         }
-        if (!cls.has(ValidationOptions::Nestable) && entry.order() == 0) {
+        if (!cls.has(ValidationOptions::Nestable) &&
+            (held_entry.order() == 0 || entry.order() == 0)) {
             report(entry, &held_entry, LockResult::AlreadyAcquired);
         } else {
             report(entry, &held_entry, LockResult::InvalidNesting);
@@ -349,15 +382,29 @@ namespace priv {
         explicit NullAcquiredLockEntry(void const *, LockClassId, usize = 0) {}
 
         [[nodiscard]]
+        auto address() const -> void const * {
+            return nullptr;
+        }
+
+        [[nodiscard]]
         auto id() const -> LockClassId {
             return INVALID_LOCK_CLASS_ID;
         }
+
+        [[nodiscard]]
+        auto order() const -> usize {
+            return 0;
+        }
+
+        auto assign_metadata(void const *, LockClassId, usize) -> void {}
+        auto clear() -> void {}
     };
 
     class NullThreadLockState {
       public:
         auto acquire(NullAcquiredLockEntry &) -> void {}
         auto release(NullAcquiredLockEntry &) -> void {}
+        auto replace(NullAcquiredLockEntry &, NullAcquiredLockEntry &) -> void {}
         auto assert_no_locks_held() -> void {}
 
         [[nodiscard]]

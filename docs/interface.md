@@ -289,27 +289,50 @@ here needs either yet, so it is left out until something does, along with
 ## Guards — `guard.hpp`
 
 ```cpp
+struct AdoptLock final {};
+constexpr auto ADOPT_LOCK = AdoptLock{};
+
+class LockOrder final {
+  public:
+    constexpr explicit LockOrder(usize value);  // value != 0
+    constexpr auto value() const -> usize;
+    constexpr auto operator+(usize delta) const -> LockOrder;
+    constexpr auto operator-(usize delta) const -> LockOrder;
+    constexpr auto operator==(LockOrder const &) const -> bool = default;
+    constexpr auto operator<=>(LockOrder const &) const = default;
+};
+
 template <typename LockType, typename Option = NoOption>
 class Guard {
   public:
-    explicit Guard(Lock<LockType> &lock);       // recorded under the declared class
-    Guard(Lock<LockType> &lock, LockOrder);     // at an order among locks of its class
-    Guard(LockType &lock);                      // transitional: DefaultLockClass<LockType>
-    Guard(Lock<LockType> &lock, Option);        // tag-object form, Guard guard{lock, IRQ_SAVE}
+    using Adoptable = /* move-only token owning a detached lock and entry */;
+
+    explicit Guard(Lock<LockType> &lock);                   // recorded under the declared class
+    Guard(Lock<LockType> &lock, LockOrder);                 // at a non-zero rank in its class
+    Guard(AdoptLock, Lock<LockType> &lock, Adoptable &&);   // adopt a detached lock
+    Guard(LockType &lock);                                  // transitional: DefaultLockClass<LockType>
+    Guard(Lock<LockType> &lock, Option);                    // tag-object form, Guard guard{lock, IRQ_SAVE}
+    Guard(Lock<LockType> &lock, LockOrder, Option);         // ordered + tag-object form
 
     ~Guard();
 
     auto unlock() -> void;                      // Zircon's Release()
     auto unguard() -> void;                     // hand the lock off without releasing it
+    auto take() -> Adoptable;                   // move the held lock to another scope
     auto call_unlocked(auto &&op) -> void;
     auto call_untracked(auto &&op) -> void;
 
     auto held() const -> bool;
-    explicit operator bool() const;             // false after unlock or a failed try-lock
+    explicit operator bool() const;             // false after unlock, take or a failed try-lock
+    auto wraps_lock(LockType const &) const -> bool;
+    auto wraps_lock(Lock<LockType> const &) const -> bool;
+    auto lock() const -> LockType const *;
 
     Guard(Guard const &) = delete;
     auto operator=(Guard const &) -> Guard & = delete;
 };
+
+using NullGuard = Guard<void>;
 
 // On Lock<LockType>, for a lock type that can check it:
 auto Lock<LockType>::assert_held() const -> void;   // TA_ASSERT()
@@ -322,18 +345,29 @@ trailing return types only a member can name its object (`TA_ASSERT()`, meaning
 `assert_held()` does the runtime check; a lock type without one cannot be
 asserted on.
 
-`LockOrder` is a strong type rather than Zircon's bare `uintptr_t`, so that the
-ordered form `Guard guard{lock, LockOrder{2}}` cannot be mistaken for the
-option-tag form `Guard guard{lock, IRQ_SAVE}`. The validator requires the
-orders of locks of one class held together to rise; a `Nestable` class only
-changes what a second lock at order zero is reported as.
+`Guard` tracks its live state with a single `LockType *` (`nullptr` when
+unheld) rather than a reference plus a boolean flag, so an uninstrumented guard
+with an empty policy state is pointer-sized (`sizeof(void *)`).
 
-Still to come: `take()` and `Guard(AdoptLock, Lock<LockType> &, Adoptable &&)`,
-which move a held lock to another scope. The held list is now doubly linked,
-so moving its record is O(1); what remains is the policy's `State`. A state
-saver adapted into a policy keeps an RAII object there, and moving that would
-restore the saved state early -- so adoption has to be limited to policies
-whose state is plain data, as every Zircon policy's is.
+`LockOrder` is a non-zero strong value type supporting `+ delta`, `- delta`,
+`==` and `<=>` rather than Zircon's bare `uintptr_t`, so that
+`Guard guard{lock, node.lock_order()}` cannot be mistaken for the option-tag
+form `Guard guard{lock, IRQ_SAVE}` and accidental bare integers (`Guard{lock,
+1}`) fail to compile. Rank zero is reserved internally for an unordered
+single-lock `Guard{lock}`: a single `Nestable` lock may still be guarded
+without an order, while holding two locks of one `Nestable` class requires both
+acquisitions to carry rising non-zero `LockOrder`s (catching an unordered outer
+lock followed by an ordered inner lock with `InvalidNesting`).
+
+`take()` and `Guard(AdoptLock, Lock<LockType> &, Adoptable &&)` move a held
+lock across scopes or into a wrapper such as `VmCowPages::LockedPtr`. Because
+each `AcquiredLockEntry` lives in its `Guard` or `Adoptable`, moving ownership
+splices the new entry in place on `ThreadLockState` (`ThreadLockState::replace`)
+under `Policy::ValidationGuard` in O(1), without re-validating or disturbing
+`ReportingDisabled` accounting. Destroying or overwriting an active `Adoptable`
+without adopting it traps immediately. Adoption is constrained to policies whose
+`State` is trivially copyable (`std::is_trivially_copyable_v<Policy::State>`):
+an RAII state saver adapted via `SaverPolicy` would restore early if moved.
 
 The acquire sequence is Zircon's `ValidateAndAcquire`, and its order is the
 point of the policy split:
@@ -435,6 +469,7 @@ class ThreadLockState {
   public:
     auto acquire(AcquiredLockEntry &) -> void;   // validate, record edges, list
     auto release(AcquiredLockEntry &) -> void;
+    auto replace(AcquiredLockEntry &original, AcquiredLockEntry &replacement) -> void;
     auto assert_no_locks_held() -> void;
     auto empty() const -> bool;
     auto last_result() const -> LockResult;     // for tests
