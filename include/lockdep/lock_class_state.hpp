@@ -21,9 +21,7 @@ namespace priv {
     class LoopDetector;
 
     /// The name of |T| as the compiler spells it, cut out of
-    /// __PRETTY_FUNCTION__ at compile time -- what Zircon's LockNameHelper
-    /// (lockdep/lock_name_helper.h) does for the class and line of a
-    /// LOCK_DEP_INSTRUMENT. For a lock declared with
+    /// __PRETTY_FUNCTION__ at compile time. For a lock declared with
     /// `lock_class<struct ThreadPiLock>()`, it is the tag's qualified name.
     ///
     /// Clang renders the function as `... type_name() [T = ThreadPiLock]`;
@@ -58,8 +56,7 @@ namespace priv {
         static constexpr char const *VALUE = STORAGE.data();
     };
 
-    /// The smallest prime from a short table that is at least |n| -- Zircon's
-    /// NextPrime() (lockdep/common.h), and the same table. Each step is a
+    /// The smallest prime from a short table that is at least |n|. Each step is a
     /// little under double the one before and as far as it can be from the
     /// powers of two either side; 0 when |n| is beyond the table.
     constexpr auto next_prime(usize const n) -> usize {
@@ -110,7 +107,7 @@ namespace priv {
     };
 
     /// The successors of one lock class: a lock-free, wait-free hash set of
-    /// class states. Zircon's LockDependencySet (lockdep/lock_dependency_set.h).
+    /// class states.
     ///
     /// Open addressing with linear probing over a fixed array, whose slots only
     /// ever change from empty to holding a class and never back. That one
@@ -124,7 +121,7 @@ namespace priv {
     ///     several CPUs at once takes exactly one slot;
     ///   - the set is full only once every slot has been probed.
     ///
-    /// All of it is relaxed, as in Zircon. The only thing one CPU publishes to
+    /// All of it is relaxed. The only thing one CPU publishes to
     /// another is the pointer itself, and what it points at is a class state
     /// with static storage, constant-initialised before anything runs; nothing
     /// is read through the pointer that its store would have to order.
@@ -181,7 +178,7 @@ namespace priv {
         }
 
       private:
-        /// Zircon's trivial hash: the address, plus the probe, modulo the prime
+        /// A trivial hash: the address, plus the probe, modulo the prime
         /// capacity.
         auto slot_for(LockClassState const *const state, usize const probe) -> Slot & {
             return m_slots[index_of(state, probe)];
@@ -203,8 +200,8 @@ namespace priv {
     ///
     /// An edge A -> B means "a lock of class B was acquired while a lock of
     /// class A was held", and it is stored in A's node, among A's successors.
-    /// Zircon stores the same edge in B's set, among its predecessors; either
-    /// works, as long as the reverse-edge check asks the matching set.
+    /// Keeping it in B's set, among its predecessors, would work as well, as
+    /// long as the reverse-edge check asked the matching set.
     ///
     /// Edges are recorded from inside the acquire path, so nothing here
     /// allocates, takes a lock, or walks the whole graph: the successors are a
@@ -267,10 +264,9 @@ namespace priv {
         ///
         /// The validator needs to tell a new edge from a known one: only a new
         /// edge can have changed what is true of the graph, so only then does
-        /// it check the pair and ask for a loop-detection pass. That is
-        /// Zircon's AddLockClass() returning Success versus DependencyExists.
-        /// The set makes the answer exact even under a race: an edge recorded
-        /// by several CPUs at once is Added for exactly one of them.
+        /// it check the pair and ask for a loop-detection pass. The set makes
+        /// the answer exact even under a race: an edge recorded by several CPUs
+        /// at once is Added for exactly one of them.
         auto add_dependency(LockClassState *const dependency) -> AddResult {
             return m_dependencies.insert(dependency);
         }
@@ -357,11 +353,11 @@ namespace priv {
 /// validation is compiled in -- its node in the lock-order graph. Its
 /// address is the class id, so it is never copied or moved.
 ///
-/// One class holding its parts as members, where Zircon chains LockClassState
-/// -> MetadataLockClassState -> ValidatorLockClassState through inheritance
-/// and picks the most derived one per feature level. Composition is this
-/// repository's default; it also leaves nothing to downcast, where the chain
-/// had every reader cast a LockClassId to whichever level it assumed.
+/// One class holding its parts as members, rather than a chain of classes
+/// that inherit one another with the most derived one picked per feature
+/// level. Composition is this repository's default; it also leaves nothing to
+/// downcast, where such a chain has every reader cast a LockClassId to
+/// whichever level it assumes.
 class LockClassState {
     using Self = LockClassState;
 
@@ -539,8 +535,8 @@ namespace priv {
         }
 
         /// Pops the component rooted at |root| and reports it once if it is a
-        /// cycle, naming its root -- as Zircon's detector reports a connected
-        /// set by its root rather than member by member.
+        /// cycle, naming its root: a connected set is reported by its root
+        /// rather than member by member.
         auto close(Node *const root) -> usize {
             usize members = 0;
             Node *member = nullptr;
@@ -626,7 +622,7 @@ namespace priv {
 } // namespace priv
 
 /// Walks the lock-order graph once and reports every cycle it finds, through
-/// system_circular_lock_dependency_detected(). Zircon's LoopDetectionPass().
+/// system_circular_lock_dependency_detected().
 ///
 /// The environment runs it in response to system_trigger_loop_detection(), on
 /// a context of its own and never concurrently with itself. Returns the number

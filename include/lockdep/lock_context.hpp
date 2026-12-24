@@ -11,9 +11,8 @@ namespace lockdep {
 /// compiled in, and an empty stand-in elsewhere, so that a member such as the
 /// kernel's `Thread::m_lock_context` costs nothing in a build without lockdep.
 ///
-/// The name predates ThreadLockState -- Zircon's name, which says that the
-/// state may belong to a CPU rather than a thread -- and stays for the members
-/// declared with it.
+/// The name says that the state may belong to a CPU rather than a thread. It
+/// predates ThreadLockState and stays for the members declared with it.
 using LockContext = IfLockValidationEnabled<ThreadLockState, priv::NullThreadLockState>;
 
 } // namespace lockdep

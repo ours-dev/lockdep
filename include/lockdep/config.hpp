@@ -12,8 +12,7 @@
 /// The set is a fixed array so that recording an edge never allocates --
 /// edges are recorded from inside the acquire path, where allocating is not an
 /// option. Overflowing it costs completeness, not soundness: the overflowing
-/// edge is reported and dropped. Zircon's counterpart is
-/// LOCK_DEP_MAX_DEPENDENCIES in lockdep/common.h.
+/// edge is reported and dropped.
 #ifndef LOCKDEP_MAX_DEPENDENCIES
 #define LOCKDEP_MAX_DEPENDENCIES 32
 #endif

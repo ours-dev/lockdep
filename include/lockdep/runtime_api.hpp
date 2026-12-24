@@ -10,17 +10,14 @@
 ///
 /// Declared here, defined by the environment -- the kernel, or a test. All of
 /// them are referenced only where validation is compiled in, so a build with
-/// lockdep_enable=false links without any of them. Zircon's counterpart is
-/// lockdep/runtime_api.h, and the kernel's definitions of it are in
-/// kernel/lib/lockdep/lock_dep.cc.
+/// lockdep_enable=false links without any of them. The kernel defines them in
+/// kernel/lib/klockdep/src/lock_dep.cpp.
 namespace lockdep {
 class AcquiredLockEntry;
 class ThreadLockState;
 
-/// The held-lock list that an acquisition of a lock with |options| belongs on.
-///
-/// The environment picks by the lock's options, as Zircon's
-/// SystemGetThreadLockState() does: the per-CPU list for an IrqSafe lock and
+/// The held-lock list that an acquisition of a lock with |options| belongs on:
+/// the per-CPU list for an IrqSafe lock and
 /// the running thread's list otherwise. An irq-safe lock can be taken from
 /// interrupt context, where the "current thread" is merely the one that was
 /// interrupted, and recording it on that thread's list would mix two
@@ -41,8 +38,7 @@ class ThreadLockState;
 /// or a handler lands in the middle of the change, so an option that takes
 /// an irq-safe lock with interrupts on -- PreemptDisable on a spin lock --
 /// disables them for the validation. And an irq-unsafe lock's validation
-/// runs with interrupts off too, as Zircon's Mutex and BrwLock policies do
-/// with LockValidationGuard, so that a preemption never finds a thread's
+/// runs with interrupts off too, so that a preemption never finds a thread's
 /// list halfway through a change.
 ///
 /// May return nullptr where there is no context yet -- early boot, before the
@@ -75,8 +71,7 @@ auto system_circular_lock_dependency_detected(LockClassId root) -> void;
 /// The environment arranges for loop_detection_pass() to run later, on a
 /// context of its own and never concurrently with itself -- the pass keeps
 /// its scratch state in the graph. It is called from the acquire path, so it
-/// must only take note: Zircon's kernel sets a flag that a lockdep thread
-/// polls.
+/// must only take note; the kernel's definition sets a flag and returns.
 auto system_trigger_loop_detection() -> void;
 
 } // namespace lockdep

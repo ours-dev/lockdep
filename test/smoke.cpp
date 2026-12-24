@@ -232,7 +232,7 @@ struct IrqSave {};
 namespace {
 // The two kinds of held-lock state an environment keeps: one for irq-safe
 // locks -- the CPU's, in a kernel -- and one for everything else -- the
-// running thread's. The split is Zircon's; see system_get_thread_lock_state().
+// running thread's. See system_get_thread_lock_state().
 lockdep::ThreadLockState g_thread_state;
 lockdep::ThreadLockState g_cpu_state;
 

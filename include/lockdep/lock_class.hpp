@@ -49,8 +49,7 @@ namespace priv {
         /// One object per (Class, Lock, Index, Options) instantiation. Its
         /// address is the class id, which is why it is an inline variable
         /// rather than defined out of line: every translation unit must agree
-        /// on it. Zircon's LockClassStateStorage::lock_class_state_ in
-        /// lockdep/lock_class.h plays the same dual role.
+        /// on it.
         static inline State m_lock_class_state{class_name<Class, Lock>(), Options};
     };
 
@@ -93,14 +92,11 @@ using DefaultLockClass = LockClass<void, Lock, 0, LockValidationOptionsV<Lock>>;
 /// belongs to a (tag, lock type) pair rather than to the tag alone: its
 /// options are the union of what the declaration says and what the lock type
 /// says about every lock of its kind -- every SpinLock is IrqSafe -- and only
-/// the constructor knows both. Zircon keys LockClass on the lock type for the
-/// same reason (lockdep/lock_class.h).
+/// the constructor knows both.
 ///
 /// The tag is any type, and is usually declared on the spot by the
 /// elaborated type specifier `struct ThreadPiLock`; its name is what a report
-/// shows. Zircon names a class by its containing type and the line number,
-/// through LOCK_DEP_INSTRUMENT's __LINE__; a tag does the same job in plain
-/// syntax.
+/// shows.
 template <typename Tag, ValidationOptions Options>
 struct LockClassName {};
 
@@ -127,7 +123,7 @@ namespace priv {
     struct NamedLockClass {
         static constexpr auto OPTIONS = DeclaredOptions | LockValidationOptionsV<LockType>;
 
-        /// The combinations Zircon's DefaultLockFlags rejects. MultiAcquire
+        /// The combinations rejected here contradict each other: MultiAcquire
         /// lets a context hold any number of locks of the class in any order,
         /// which is exactly what Nestable forbids and what ReAcquireFatal
         /// would treat as fatal.
@@ -177,13 +173,13 @@ concept AssertsHeldShared = requires(LockType const &lock) { lock.assert_held_sh
 
 /// A lock and the class it belongs to.
 ///
-/// Composition rather than Zircon's shape. Zircon makes the class part of the
-/// type, `LockDep<Class, LockType, Index> : Lock<LockType>`, and then needs
-/// the base class to erase it again so that an accessor can return
+/// Composition rather than inheritance. Making the class part of the type,
+/// `LockDep<Class, LockType, Index> : Lock<LockType>`, would then need a base
+/// class to erase it again so that an accessor could return
 /// `Lock<LockType> *` whatever the class. Holding the class id as a member
 /// makes `Lock<SpinLock>` the one type from the start: there is nothing to
-/// erase and no base class. Zircon stores the id in the lock anyway
-/// (Lock::AvailableState::id_), so this pays nothing it did not.
+/// erase and no base class. The base class would have to store the id too, so
+/// this costs no space.
 ///
 /// The object is the capability the thread-safety analysis sees: guard
 /// members with TA_GUARDED(m_lock) where m_lock is the Lock, and lock()
@@ -217,10 +213,10 @@ class TA_CAPABILITY("lock") Lock {
     /// Asserts that the current context holds this lock, and tells the
     /// thread-safety analysis so for code it cannot follow -- a function
     /// reached only with the lock held, whose caller the analysis does not
-    /// see. Zircon's lockdep::AssertHeld().
+    /// see.
     ///
-    /// A member, not a free function as in Zircon: the analysis attribute has
-    /// to name what it asserts, and only a member can name its object
+    /// A member, not a free function: the analysis attribute has to name what
+    /// it asserts, and only a member can name its object
     /// (TA_ASSERT() means *this) in the leading position that trailing return
     /// types leave it. The runtime check is the inner lock's own
     /// assert_held(); a lock type without one cannot be asserted on, since an

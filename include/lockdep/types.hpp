@@ -7,15 +7,12 @@ namespace lockdep {
 class LockClassState;
 
 /// Identifies a lock class. The address of the class' state object is unique
-/// and stable for the lifetime of the image, so it doubles as the id -- the
-/// same trick as Zircon's LockClassId in lockdep/common.h.
+/// and stable for the lifetime of the image, so it doubles as the id.
 using LockClassId = LockClassState const *;
 
 constexpr LockClassId INVALID_LOCK_CLASS_ID = nullptr;
 
-/// What the validator concluded about one acquisition. Zircon's LockResult
-/// (lockdep/common.h), less its internal DependencyExists, which only ever
-/// distinguished "new edge" from "known edge" inside the validator.
+/// What the validator concluded about one acquisition.
 enum class LockResult : u8 {
     Success,
 

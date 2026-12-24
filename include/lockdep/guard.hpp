@@ -258,8 +258,7 @@ namespace priv {
 /// taken here: without TA_SCOPED_CAPABILITY on this class every TA_REQUIRES
 /// in the tree reads as unsatisfied and every TA_RELEASE as "releasing a lock
 /// that was never held" -- the annotations were pure documentation until this
-/// was added. Mirrors Zircon's lockdep::Guard, which is __TA_SCOPED_CAPABILITY
-/// with __TA_ACQUIRE on the constructor and __TA_RELEASE on Release().
+/// was added. The constructor carries TA_ACQUIRE and unlock() TA_RELEASE.
 template <typename LockType, typename Option>
 class TA_SCOPED_CAPABILITY Guard {
     using Self = Guard;
@@ -269,8 +268,7 @@ class TA_SCOPED_CAPABILITY Guard {
     /// looks exactly like a correct one. It has to fail here rather than at run
     /// time, where it surfaced as a thread preempted inside PmZone's critical
     /// section and the next thread on the same CPU spinning on the lock it
-    /// still held. Zircon's Guard carries the same assertion against
-    /// AmbiguousOption. Checked before the general one below, so that this
+    /// still held. Checked before the general assertion below, so that this
     /// case gets the message that says what to write instead.
     static_assert(!std::is_same_v<Option, NoOption> || !OptionRequired<LockType>,
                   "this lock must be guarded with an option: Guard<Lock, lockdep::IrqSave> "
@@ -352,7 +350,7 @@ class TA_SCOPED_CAPABILITY Guard {
     ///
     /// The policy restores what it saved at this point, not when the guard is
     /// destroyed: after `guard.unlock()` the CPU is back in the state it was
-    /// in before the guard, as with Zircon's Guard::Release(). Keeping
+    /// in before the guard. Keeping
     /// interrupts disabled until the end of the scope instead would leave a
     /// stretch of code that holds no lock yet still runs with interrupts off,
     /// which nothing in its text says.
@@ -429,7 +427,7 @@ class TA_SCOPED_CAPABILITY Guard {
     /// Releases the lock around |op| and takes it back afterwards, so that one
     /// guard can cover a larger scope with an unlocked stretch in the middle
     /// -- typically a loop that has to drop the lock to do something that may
-    /// block. Zircon's Guard::CallUnlocked().
+    /// block.
     ///
     /// The release goes through the policy, so |op| runs with the state the
     /// guard saved restored -- interrupts back on, for IrqSave -- and the
@@ -452,8 +450,8 @@ class TA_SCOPED_CAPABILITY Guard {
     /// Withdraws the record of the acquisition around |op| without releasing
     /// the lock. For the narrow case where validation is more pessimistic than
     /// the code: |op| asserts that no locks are held, say, and this lock is in
-    /// fact safe to hold across it. A scoped form of TrackingDisabled that is
-    /// meant to be temporary. Zircon's Guard::CallUntracked().
+    /// fact safe to hold across it. A scoped form of TrackingDisabled meant to
+    /// be temporary.
     template <typename Op>
     auto call_untracked(Op &&op) -> void {
         if (m_lock == nullptr) {
@@ -480,12 +478,11 @@ class TA_SCOPED_CAPABILITY Guard {
     /// constructor as leaving `m_lock` held and unlock() as releasing a lock
     /// that was never acquired.
     ///
-    /// The order is Zircon's ValidateAndAcquire(): the policy prepares, the
-    /// acquisition is recorded, then the lock is taken -- recorded before it
-    /// is taken so that a report about an acquisition that is about to
-    /// deadlock can name it. When a try-lock fails, the record is withdrawn;
-    /// undoing whatever pre_validate() did is the policy's own business, as
-    /// in Zircon.
+    /// The policy prepares saved state, the acquisition is recorded, then the
+    /// lock is taken -- recorded before it is taken so that a report about an
+    /// acquisition that is about to deadlock can name it. When a try-lock fails,
+    /// the record is withdrawn; undoing whatever pre_validate() did is the
+    /// policy's own business.
     TA_NO_THREAD_SAFETY_ANALYSIS auto guard() -> void {
         Policy::pre_validate(*m_lock, m_state);
         record();
@@ -496,8 +493,7 @@ class TA_SCOPED_CAPABILITY Guard {
         m_lock = nullptr;
     }
 
-    /// The record goes before the lock does, in the order Zircon's
-    /// Guard::Release() documents: releasing may re-enable interrupts, and a
+    /// The record goes before the lock does: releasing may re-enable interrupts, and a
     /// handler that then takes the same lock must not find it still recorded
     /// as held here.
     TA_NO_THREAD_SAFETY_ANALYSIS auto release_lock() -> void {
@@ -583,28 +579,17 @@ Guard(AdoptLock, Lock<LockType> &, priv::GuardAdoptable<LockType, Option> &&)
 /// Two locks of one class held together are ordered by address, so any two
 /// sites that lock the same set agree on the order however they list it --
 /// which is what makes holding several of one class safe at all. Each lock is
-/// held by a Guard whose LockOrder is its address, so the validator checks
-/// the order rises. Zircon's GuardMultiple (lockdep/guard_multiple.h).
+/// held by a Guard whose LockOrder is its address, so the validator checks the
+/// order rises.
 ///
-/// Named after std::scoped_lock, the standard's guard over several locks, but
-/// not built on its algorithm. std::scoped_lock avoids deadlock through
-/// std::lock -- take one lock, try the others, and on a failure drop them all
-/// and start over -- so one set of locks may be taken in a different order on
-/// every attempt. Lockdep would see the same locks taken in both orders and
-/// report them. Linux's lockdep could live with that, as it records no
-/// dependency for a try-lock (validate_chain() in kernel/locking/lockdep.c),
-/// but only by leaving every lock but the one it blocks on unchecked. A fixed
-/// order keeps them all checked.
+/// Named after std::scoped_lock, but not built on std::lock's retry loop: a
+/// different order on each attempt would make lockdep report false cycles, so
+/// this type sorts by address and keeps a fixed order while checking every lock.
 ///
-/// Shaped like std::scoped_lock all the same: the locks' types are the class's
-/// parameter pack, so the count is sizeof... of it rather than a number a
-/// caller supplies, and class template argument deduction works straight from
-/// the constructors -- `ScopedGuard guard{a, b}` is a ScopedGuard<NoOption, T,
-/// T>, with no deduction guide written for it. Zircon's GuardMultiple takes
-/// the count as a parameter instead, which with deduction could only be
-/// filled in by guides restating what the constructor already says. The
-/// option comes first, in the type as in the call, because a class
-/// template's pack has to be its last parameter.
+/// The locks' types are the class template parameter pack, so the count is
+/// sizeof...(LockTypes) and deduction works from `ScopedGuard guard{a, b}`.
+/// The option comes first in the template parameter list because a parameter
+/// pack must be last.
 ///
 /// Meant for locks of one class. Locks of different classes are nested Guards,
 /// whose order is exactly what the validator is there to check; given here,
@@ -625,16 +610,14 @@ class ScopedGuard {
         (std::is_same_v<LockTypes, LockType> && ...),
         "ScopedGuard holds locks of one type; locks of different types are nested Guards");
 
-    /// The same restriction as Zircon's: a Nestable class orders its locks
-    /// itself, and mixing that order with the address order would compare two
-    /// unrelated sequences.
+    /// Nestable classes carry their own lock order; mixing that with address
+    /// order would compare two unrelated sequences.
     static_assert(!priv::has_option(LockValidationOptionsV<LockType>, ValidationOptions::Nestable),
                   "a Nestable lock type is ordered by its own orders, not by ScopedGuard");
 
   public:
-    /// Excluded from the thread-safety analysis, as Zircon's GuardMultiple is:
-    /// the locks are held by Guards built inside std::optional, where the
-    /// analysis cannot follow them.
+    /// Guards live in std::optional so construction can be deferred; the
+    /// thread-safety analysis cannot follow optional emplace.
     TA_NO_THREAD_SAFETY_ANALYSIS explicit ScopedGuard(Lock<LockTypes> &...locks) {
         Lock<LockType> *sorted[COUNT] = {&locks...};
         sort_by_address(sorted);
@@ -706,7 +689,7 @@ class ScopedGuard {
 
     /// Guards are neither movable nor default-constructible, and have to be
     /// constructed after sorting; an optional per slot is the plain way to
-    /// construct each in place, where Zircon uses a union.
+    /// construct each in place.
     std::optional<Guard<LockType, Option>> m_guards[COUNT];
 };
 

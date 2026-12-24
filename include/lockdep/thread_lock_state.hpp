@@ -15,8 +15,7 @@ namespace lockdep {
 /// The record of one lock held by one context.
 ///
 /// It lives in the Guard that holds the lock, on that context's stack, so the
-/// held-lock list never allocates. Zircon's AcquiredLockEntry
-/// (lockdep/thread_lock_state.h).
+/// held-lock list never allocates.
 class AcquiredLockEntry {
     using Self = AcquiredLockEntry;
 
@@ -71,12 +70,11 @@ class AcquiredLockEntry {
     LockClassId m_id{INVALID_LOCK_CLASS_ID};
     usize m_order{0};
 
-    /// Doubly linked, as Zircon's fbl::DoublyLinkedList is: a lock released
-    /// out of order is unlinked in O(1), and an entry that moves to another
-    /// frame can take its predecessor's place in O(1). The hook's default
-    /// SafeLink mode also traps an entry destroyed while still on a list --
-    /// a Guard's frame abandoned with the lock recorded as held -- which is
-    /// Zircon's `ZX_DEBUG_ASSERT(!InContainer())` in ~AcquiredLockEntry.
+    /// Doubly linked: a lock released out of order is unlinked in O(1), and an
+    /// entry that moves to another frame can take its predecessor's place in
+    /// O(1). The hook's default SafeLink mode also traps an entry destroyed
+    /// while still on a list -- a Guard's frame abandoned with the lock
+    /// recorded as held.
     ustl::collections::intrusive::ListMemberHook<> m_hook;
     USTL_DECLARE_HOOK_OPTION(Self, m_hook, HookOption);
 
@@ -85,7 +83,7 @@ class AcquiredLockEntry {
 };
 
 /// The locks held by one context, and the validation of each acquisition
-/// against them. Zircon's ThreadLockState.
+/// against them.
 ///
 /// "Context" is the environment's to define: system_get_thread_lock_state()
 /// hands out the running thread's state for most locks and the CPU's for
@@ -104,8 +102,7 @@ class ThreadLockState {
     /// held list. Called before the lock is taken, so that a report can name
     /// the acquisition that is about to deadlock.
     ///
-    /// The checks and their order are Zircon's ThreadLockState::Acquire(), for
-    /// each held entry in turn:
+    /// For each held entry in turn:
     ///
     ///   1. the held lock is a leaf -- nothing may follow it;
     ///   2. the held lock is of the same class -- the very same lock is
@@ -116,9 +113,9 @@ class ThreadLockState {
     ///      the graph was checked when it went in, so an ordering that recurs
     ///      is reported once rather than at every acquisition.
     ///
-    /// and, where the environment keeps irq-safe locks on a state of their
-    /// own, one check Zircon leaves out: an irq-unsafe lock is also checked
-    /// against the irq-safe locks held there.
+    /// And, where the environment keeps irq-safe locks on a state of their
+    /// own, an irq-unsafe lock is also checked against the irq-safe locks held
+    /// there.
     ///
     /// All of it is O(locks held), and the one check that needs the whole
     /// graph -- a cycle through classes this context does not hold -- is left
@@ -197,7 +194,7 @@ class ThreadLockState {
 
     /// Fatal if this context holds any tracked lock -- for code that must run
     /// with none held, such as a context switch out of a thread. Reports the
-    /// most recent acquisition, as Zircon does.
+    /// most recent acquisition.
     auto assert_no_locks_held() -> void {
         if constexpr (!LOCK_VALIDATION_ENABLED) {
             return;
@@ -290,12 +287,12 @@ class ThreadLockState {
     /// a split environment never lets meet on one.
     ///
     /// The kernel keeps irq-safe locks on the CPU's state and the rest on the
-    /// thread's, as Zircon's SystemGetThreadLockState() does, so that an
-    /// interrupt handler never changes the list of the thread it interrupted.
+    /// thread's, so that an interrupt handler never changes the list of the
+    /// thread it interrupted.
     /// That split is right for recording and wrong for this question: the
     /// held irq-safe locks sit on the other list, where the loop in acquire()
-    /// never looks, and the check it runs could not fire. Zircon has the same
-    /// gap. So the CPU's state is asked directly.
+    /// never looks, and the check it runs could not fire. So the CPU's state is
+    /// asked directly.
     ///
     /// Only the rule is checked; no edge is recorded across the states, and
     /// none needs to be. A cycle through classes of both kinds has to step
@@ -326,8 +323,7 @@ class ThreadLockState {
     ///
     /// Reporting is suspended for the duration of the report itself: a
     /// reporter that takes a lock -- to print, say -- would otherwise be
-    /// validated in the middle of a report, and report again. Zircon's
-    /// ThreadLockState::Report().
+    /// validated in the middle of a report and report again.
     auto report(AcquiredLockEntry const &entry, AcquiredLockEntry const *conflicting,
                 LockResult const result) -> void {
         if (reporting_disabled()) {
@@ -416,12 +412,11 @@ namespace priv {
 } // namespace priv
 
 /// Fatal if the running context holds any tracked lock -- placed before a
-/// call that may block, say. Zircon's lockdep::AssertNoLocksHeld() asks only
-/// the thread's state; with irq-safe locks kept on the CPU's, that lets a
-/// spin lock held into such a call pass unseen, so the state irq-safe locks
-/// go on is asked as well, where it is another one. A context that could move
-/// to another CPU is handed no such state (see system_get_thread_lock_state())
-/// and holds no irq-safe lock to find.
+/// call that may block, say. Irq-safe locks are kept on the CPU's state, so
+/// asking only the thread's would let a spin lock held into such a call pass
+/// unseen: the state irq-safe locks go on is asked as well, where it is another
+/// one. A context that could move to another CPU is handed no such state (see
+/// system_get_thread_lock_state()) and holds no irq-safe lock to find.
 ///
 /// A context switch, where the scheduler holds irq-safe locks of its own on
 /// purpose, asks the outgoing thread's state alone, through

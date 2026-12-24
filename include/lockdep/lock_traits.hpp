@@ -51,8 +51,7 @@ struct LockTraitsImpl {
 /// lookup finds it at template definition time while ADL still picks up the
 /// per-lock overloads LOCK_DEP_TRAITS declares next to each lock type. Without
 /// it a lock with no LOCK_DEP_TRAITS is a hard error rather than a lock with
-/// default traits -- Zircon gets the same effect from the primary LockTraits
-/// template in lockdep/lock_class.h.
+/// default traits.
 constexpr auto lock_dep_extract_traits_helper(void const volatile *)
     -> ustl::traits::IntConstant<lockdep::ValidationOptions::None>;
 
